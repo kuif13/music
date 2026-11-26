@@ -93,11 +93,29 @@ re-processed every run. To review them:
 npx wrangler d1 execute churchmouse-db --remote --command "SELECT p.id, m.title, p.description, substr(p.musicxml_error, 1, 120) FROM pdf_detail p JOIN music_master m ON m.id = p.master_id WHERE p.musicxml_status = 'failed';"
 ```
 
+## Free-rhythm music (the Genevan psalms)
+
+The psalms are printed without barlines. Audiveris then treats each whole
+system as one measure, cannot fit it to the time signature, and drops every
+chord it cannot place in time — on Psalm 1 it kept 59 of about 230 notes.
+
+The converter handles this automatically: if Audiveris reports chords it could
+not place, it runs a second pass with time signatures ignored and keeps
+whichever pass found more notes. You will see a line like
+`notes: 59 with time signature, 231 ignoring it -> keeping the free-rhythm pass`.
+Barlined music needs only the first pass and keeps its time signature.
+
 ## Known limitations
 
 - **Recognition is not perfect.** Audiveris works best on clean, printed scores.
   Expect failures and errors on faint scans and handwriting — check a converted
-  file before relying on it for transposition.
+  file before relying on it for transposition. MuseScore (free) opens `.mxl`.
+- **Free-rhythm results have untidy voices.** Without barlines Audiveris splits
+  each staff into several voices. The pitches are what transposition needs, but
+  the score can look cluttered when displayed.
+- **Lyrics and titles are not read.** Audiveris logs "No installed OCR
+  languages". Not needed for transposing; installing Tesseract language data
+  for Audiveris would add them.
 - **Multi-movement scores are recorded as failed.** If Audiveris splits a PDF
   into several movements (e.g. a first and second melody), there is one column
   to store the result in, so it is marked failed with an explanation rather

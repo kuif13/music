@@ -28,6 +28,8 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 from glob import glob
 from pathlib import Path
 
@@ -35,6 +37,16 @@ HERE = Path(__file__).resolve().parent
 USER_AGENT = 'churchmouse-musicxml-converter/1.0'
 NETWORK_RETRIES = 3
 ERROR_TAIL_CHARS = 1500
+
+# Genevan psalms are printed in free rhythm: no barlines, only a final one. Audiveris
+# then reads each whole system as a single measure, cannot fit it to the printed
+# time signature, and drops every chord it cannot place in time - on Psalm 1 it kept
+# about a quarter of the notes. Making every time signature too wide to qualify
+# lets it accept measures of free length, which recovered all of them. Barlined
+# music recognises the same either way but would lose its time signature, so this
+# is only used as a retry when the first pass reports unplaced chords.
+FREE_RHYTHM_ARGS = ['-constant', 'org.audiveris.omr.sheet.time.TimeBuilder.maxTimeWidth=0.1']
+UNPLACED_CHORD_MARKER = 'No timeOffset'
 
 log = logging.getLogger('converter')
 
@@ -176,9 +188,9 @@ def _error_text(http_error):
 
 # ── Audiveris ────────────────────────────────────────────────────────────────
 
-def run_audiveris(audiveris, pdf_path, out_dir, timeout_s):
-    """Run Audiveris on one PDF; return the .mxl files it produced."""
-    cmd = audiveris + ['-batch', '-export', '-output', str(out_dir), '--', str(pdf_path)]
+def run_audiveris(audiveris, pdf_path, out_dir, timeout_s, extra_args=()):
+    """Run Audiveris on one PDF; return (the .mxl files it produced, its log text)."""
+    cmd = audiveris + ['-batch', '-export', *extra_args, '-output', str(out_dir), '--', str(pdf_path)]
     log.debug('  $ %s', subprocess.list2cmdline(cmd))
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -201,7 +213,22 @@ def run_audiveris(audiveris, pdf_path, out_dir, timeout_s):
         tail = text.strip()[-ERROR_TAIL_CHARS:] or '(no output)'
         raise ConversionError(f'Audiveris produced no MusicXML (exit code {proc.returncode}). Output tail:\n{tail}')
 
-    return produced
+    return produced, text
+
+
+def count_pitched_notes(mxl_paths):
+    """Pitched notes across the given .mxl files; rests are not counted."""
+    total = 0
+    for path in mxl_paths:
+        with zipfile.ZipFile(path) as z:
+            for member in z.namelist():
+                if member.startswith('META-INF') or not member.endswith('.xml'):
+                    continue
+                root = ET.fromstring(z.read(member))
+                total += sum(1 for el in root.iter()
+                             if el.tag.rsplit('}', 1)[-1] == 'note'
+                             and any(c.tag.rsplit('}', 1)[-1] == 'pitch' for c in el))
+    return total
 
 
 def _kill_tree(proc):
@@ -236,7 +263,12 @@ def convert_one(api, audiveris, item, timeout_s, keep_work):
         out_dir.mkdir()
 
         started = time.monotonic()
-        produced = run_audiveris(audiveris, pdf_path, out_dir, timeout_s)
+        produced, audiveris_log = run_audiveris(audiveris, pdf_path, out_dir, timeout_s)
+
+        unplaced = audiveris_log.count(UNPLACED_CHORD_MARKER)
+        if unplaced:
+            produced = retry_free_rhythm(audiveris, pdf_path, work, timeout_s, produced, unplaced)
+
         elapsed = time.monotonic() - started
 
         if len(produced) > 1:
@@ -253,6 +285,27 @@ def convert_one(api, audiveris, item, timeout_s, keep_work):
             log.info('  work folder kept: %s', work)
         else:
             shutil.rmtree(work, ignore_errors=True)
+
+
+def retry_free_rhythm(audiveris, pdf_path, work, timeout_s, first, unplaced):
+    """Second pass with time signatures ignored; keep whichever pass found more notes."""
+    log.info('  %d chords could not be placed in time (free rhythm?); retrying with time signatures ignored',
+             unplaced)
+
+    out_dir = work / 'out-free-rhythm'
+    out_dir.mkdir()
+
+    try:
+        second, _ = run_audiveris(audiveris, pdf_path, out_dir, timeout_s, FREE_RHYTHM_ARGS)
+    except ConversionError as e:
+        log.warning('  retry produced nothing (%s); keeping the first pass', str(e).splitlines()[0])
+        return first
+
+    n_first, n_second = count_pitched_notes(first), count_pitched_notes(second)
+    keep_second = n_second > n_first
+    log.info('  notes: %d with time signature, %d ignoring it -> keeping %s',
+             n_first, n_second, 'the free-rhythm pass' if keep_second else 'the first pass')
+    return second if keep_second else first
 
 
 def describe(item):
