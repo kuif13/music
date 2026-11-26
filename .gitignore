@@ -7,3 +7,7 @@ __pycache__/
 .wrangler/
 *.js_
 *.js.map
+# Local secrets: wrangler dev vars, and the PC converter's config
+.dev.vars
+tools/musicxml-converter/converter.env
+tools/musicxml-converter/logs/

@@ -155,10 +155,11 @@ export async function handlePdf(request, env, path, user) {
     if (!isAdminOrCM(user)) return errorResponse('Forbidden', 403);
 
     const pdfId = idMatch[1];
-    const row = await env.DB.prepare('SELECT r2_key FROM pdf_detail WHERE id = ?').bind(pdfId).first();
+    const row = await env.DB.prepare('SELECT r2_key, musicxml_r2_key FROM pdf_detail WHERE id = ?').bind(pdfId).first();
     if (!row) return errorResponse('Not found', 404);
 
-    await env.PDF_BUCKET.delete(row.r2_key);
+    // The PDF and, if it has been converted, its MusicXML.
+    await env.PDF_BUCKET.delete([row.r2_key, row.musicxml_r2_key].filter(Boolean));
     await env.DB.prepare('DELETE FROM pdf_detail WHERE id = ?').bind(pdfId).run();
 
     return jsonResponse({ message: 'Deleted' });

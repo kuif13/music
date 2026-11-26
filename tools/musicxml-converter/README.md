@@ -1,0 +1,106 @@
+# PDF → MusicXML converter
+
+Runs on a PC. Finds PDFs in ChurchMouse that have no MusicXML yet, converts
+each one with [Audiveris](https://github.com/Audiveris/audiveris) (optical
+music recognition), uploads the `.mxl` to R2 and records it against the PDF.
+This is phase 1 of transposition: phase 2 will transpose from these files.
+
+It talks only to the app's own API, so the PC needs no Cloudflare or R2 keys —
+just one token, which can only do these converter operations.
+
+## One-time setup
+
+Run these from the project folder (`D:\churchmouse\music`) unless noted.
+
+**1. Sign Wrangler in** (it opens a browser):
+
+```
+npx wrangler login
+```
+
+**2. Add the database columns** — skip if already done:
+
+```
+npm run db:migrate:002
+```
+
+A "duplicate column name: musicxml_r2_key" error means it was already applied.
+
+**3. Create the converter token.** Generate a random value:
+
+```
+py -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Give it to the worker (paste the value when prompted):
+
+```
+npx wrangler secret put CONVERTER_TOKEN
+```
+
+**4. Deploy the worker** — after step 2, never before: the delete routes read
+the new columns.
+
+```
+npx wrangler deploy
+```
+
+**5. Configure the converter.** In `tools\musicxml-converter`, copy
+`converter.env.example` to `converter.env` and set `CONVERTER_TOKEN` to the
+same value as step 3. `converter.env` is gitignored.
+
+**6. Install Audiveris** from its
+[releases page](https://github.com/Audiveris/audiveris/releases) (the Windows
+installer). The converter looks for it under `C:\Program Files`; if it is
+somewhere else, set `AUDIVERIS_CMD` in `converter.env`.
+
+## Running it
+
+From `tools\musicxml-converter`:
+
+| Command | Does |
+|---|---|
+| `py convert.py --dry-run` | List what would be converted |
+| `py convert.py --limit 1 --verbose --keep-work` | Convert one, show the Audiveris command, keep its files |
+| `py convert.py --limit 20` | Convert the next 20 |
+| `py convert.py` | Convert everything outstanding |
+| `py convert.py --retry-failed` | Also retry PDFs that failed before |
+| `py convert.py --pdf <id>` | (Re)convert one PDF, even if already done |
+
+Do the `--limit 1` run first: it is the real check that Audiveris is installed
+and invoked correctly. `--keep-work` leaves the temp folder (path is logged)
+with Audiveris' own output in `out\audiveris.log`.
+
+It processes oldest first and is safe to stop with Ctrl+C at any point — the
+PDF in progress is left untouched and picked up next run. Each run writes a log
+to `logs\`.
+
+## What gets recorded
+
+Each PDF row has:
+
+| Column | Meaning |
+|---|---|
+| `musicxml_r2_key` | R2 key of the `.mxl` (`musicxml/<master>/<pdf>.mxl`) |
+| `musicxml_status` | empty = not tried, `done`, or `failed` |
+| `musicxml_error` | why the last attempt failed |
+| `musicxml_updated_at` | when it was last attempted |
+
+Failed PDFs are **not** retried automatically, so a bad scan is not
+re-processed every run. To review them:
+
+```
+npx wrangler d1 execute churchmouse-db --remote --command "SELECT p.id, m.title, p.description, substr(p.musicxml_error, 1, 120) FROM pdf_detail p JOIN music_master m ON m.id = p.master_id WHERE p.musicxml_status = 'failed';"
+```
+
+## Known limitations
+
+- **Recognition is not perfect.** Audiveris works best on clean, printed scores.
+  Expect failures and errors on faint scans and handwriting — check a converted
+  file before relying on it for transposition.
+- **Multi-movement scores are recorded as failed.** If Audiveris splits a PDF
+  into several movements (e.g. a first and second melody), there is one column
+  to store the result in, so it is marked failed with an explanation rather
+  than silently keeping only the first.
+- **Run one copy at a time.** Two copies would pick up the same PDFs.
+- Deleting a PDF or music record in the app also deletes its MusicXML.

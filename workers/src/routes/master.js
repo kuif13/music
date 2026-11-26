@@ -124,11 +124,13 @@ export async function handleMaster(request, env, path, user) {
 
         // Get all child R2 keys to delete from object storage
         const { results: pdfs } = await env.DB.prepare(
-            'SELECT r2_key FROM pdf_detail WHERE master_id = ?'
+            'SELECT r2_key, musicxml_r2_key FROM pdf_detail WHERE master_id = ?'
         ).bind(id).all();
 
-        // Delete from R2
-        await Promise.all(pdfs.map(p => env.PDF_BUCKET.delete(p.r2_key)));
+        // Delete from R2: each PDF and, where converted, its MusicXML. One
+        // multi-key delete instead of a request per object.
+        const keys = pdfs.flatMap(p => [p.r2_key, p.musicxml_r2_key]).filter(Boolean);
+        if (keys.length) await env.PDF_BUCKET.delete(keys);
 
         // D1 cascade will remove pdf_detail rows
         const deleteStmt = env.DB.prepare('DELETE FROM music_master WHERE id = ?').bind(id);

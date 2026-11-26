@@ -9,6 +9,7 @@ import { handleMaster }   from './routes/master.js';
 import { handlePdf }      from './routes/pdf.js';
 import { handleSearch }   from './routes/search.js';
 import { handlePlaylists } from './routes/playlists.js';
+import { handleConverter } from './routes/converter.js';
 import { verifyJWT, errorResponse, jsonResponse } from './lib/utils.js';
 
 const CORS_HEADERS = {
@@ -34,6 +35,12 @@ export default {
       // ── Public routes (no auth required) ─────────────────────────────────
       if (path.startsWith('/auth/')) {
         return addCors(await handleAuth(request, env, path));
+      }
+
+      // Converter routes carry their own token rather than a user session, so
+      // they are dispatched before the JWT check, which would reject it.
+      if (path.startsWith('/converter/')) {
+        return addCors(await handleConverter(request, env, path));
       }
 
       // ── Protected routes ──────────────────────────────────────────────────

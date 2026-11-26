@@ -64,6 +64,11 @@ CREATE TABLE IF NOT EXISTS pdf_detail (
   file_name   TEXT NOT NULL,
   r2_key      TEXT NOT NULL,          -- R2 object key (storage path)
   file_size   INTEGER,
+  -- MusicXML from optical music recognition; see migrations/002_add_pdf_musicxml.sql
+  musicxml_r2_key     TEXT,           -- R2 key of the .mxl; NULL until converted
+  musicxml_status     TEXT CHECK (musicxml_status IN ('done', 'failed')),  -- NULL = not attempted
+  musicxml_error      TEXT,           -- reason the last attempt failed
+  musicxml_updated_at INTEGER,        -- unix seconds of the last attempt
   created_by  TEXT NOT NULL REFERENCES users(id),
   created_at  INTEGER NOT NULL DEFAULT (unixepoch()),
   updated_at  INTEGER NOT NULL DEFAULT (unixepoch())
