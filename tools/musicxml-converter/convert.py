@@ -11,15 +11,20 @@ Cloudflare or R2 credentials - just the CONVERTER_TOKEN from converter.env.
     py convert.py --limit 5          convert the next five
     py convert.py                    convert everything outstanding
     py convert.py --retry-failed     include PDFs that failed before
-    py convert.py --pdf <id>         (re)convert one specific PDF
+    py convert.py --typeset-only     skip scanned PDFs, leaving them for later
+    py convert.py --title "Ps 1"     only this music record's PDFs (repeatable)
+    py convert.py --pdf <id>         convert one PDF (--force to replace its MusicXML)
+    py convert.py --import <id> <file.mxl>   attach your own corrected MusicXML
 
 Standard library only; nothing to pip install. See README.md for setup.
 """
 
 import argparse
+import io
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -57,6 +62,10 @@ class FatalError(Exception):
 
 class ConversionError(Exception):
     """This PDF could not be converted. Recorded against it; the run continues."""
+
+
+class SkippedScan(Exception):
+    """--typeset-only and this PDF is a scan. Nothing is recorded; it stays pending."""
 
 
 # ── Configuration ────────────────────────────────────────────────────────────
@@ -244,7 +253,24 @@ def _kill_tree(proc):
 
 # ── Main loop ────────────────────────────────────────────────────────────────
 
-def convert_one(api, audiveris, item, timeout_s, keep_work):
+def looks_scanned(pdf_path):
+    """True for a scanned page: page images and no fonts at all.
+
+    Typeset PDFs from notation software draw the music with fonts and vector
+    paths; a scan is a picture of the page. Recognition is far better on the
+    former, so --typeset-only converts those and leaves scans for later.
+
+    Errs towards "typeset": a scan with an OCR text layer has fonts, and a PDF
+    that packs its objects into compressed object streams hides both markers.
+    Either way the PDF is simply converted, which is harmless.
+    """
+    data = pdf_path.read_bytes()
+    has_images = re.search(rb'/Subtype\s*/Image', data) is not None
+    has_fonts = re.search(rb'/BaseFont|/FontDescriptor', data) is not None
+    return has_images and not has_fonts
+
+
+def convert_one(api, audiveris, item, timeout_s, keep_work, typeset_only=False):
     work = Path(tempfile.mkdtemp(prefix='cm-mxl-'))
     try:
         # Named by id: Audiveris names its output after the input file, and the
@@ -258,6 +284,9 @@ def convert_one(api, audiveris, item, timeout_s, keep_work):
             if e.status == 404:
                 raise ConversionError(f'Could not download the PDF: {e}')
             raise
+
+        if typeset_only and looks_scanned(pdf_path):
+            raise SkippedScan()
 
         out_dir = work / 'out'
         out_dir.mkdir()
@@ -280,6 +309,13 @@ def convert_one(api, audiveris, item, timeout_s, keep_work):
 
         result = api.upload_musicxml(item['id'], produced[0].read_bytes())
         log.info('  done in %.0fs -> %s (%s bytes)', elapsed, result['musicxml_r2_key'], result['bytes'])
+        if keep_work:
+            # Name the exact file: after a free-rhythm retry the folder holds
+            # both passes, and the discarded one is easy to open by mistake.
+            log.info('  uploaded file kept: %s', produced[0])
+    except SkippedScan:
+        keep_work = False   # nothing worth keeping: no recognition was run
+        raise
     finally:
         if keep_work:
             log.info('  work folder kept: %s', work)
@@ -308,6 +344,91 @@ def retry_free_rhythm(audiveris, pdf_path, work, timeout_s, first, unplaced):
     return second if keep_second else first
 
 
+MXL_MIMETYPE = b'application/vnd.recordare.musicxml'
+MXL_CONTAINER = (b'<?xml version="1.0" encoding="UTF-8"?>\n'
+                 b'<container><rootfiles><rootfile full-path="score.musicxml" '
+                 b'media-type="application/vnd.recordare.musicxml+xml"/></rootfiles></container>\n')
+
+
+def _score_root(xml_bytes, where):
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as e:
+        raise FatalError(f'{where} is not valid XML: {e}')
+    if root.tag.rsplit('}', 1)[-1] not in ('score-partwise', 'score-timewise'):
+        raise FatalError(f'{where} is XML but not a MusicXML score (root element <{root.tag}>)')
+    return root
+
+
+def _count_notes(root):
+    return sum(1 for el in root.iter()
+               if el.tag.rsplit('}', 1)[-1] == 'note'
+               and any(c.tag.rsplit('}', 1)[-1] == 'pitch' for c in el))
+
+
+def prepare_import(path):
+    """Read a MusicXML file for upload; return (.mxl bytes, pitched-note count).
+
+    Accepts compressed .mxl, or uncompressed .musicxml/.xml - MuseScore exports
+    either - and packs the latter into a .mxl, which is what the API stores.
+    """
+    if not path.is_file():
+        raise FatalError(f'File not found: {path}')
+    data = path.read_bytes()
+
+    if data[:5] == b'%PDF-':
+        raise FatalError(f'{path.name} is a PDF. --import needs the MusicXML file (.mxl or .musicxml) '
+                         'exported from MuseScore or similar.')
+
+    if data[:4] == b'PK\x03\x04':
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                container = ET.fromstring(z.read('META-INF/container.xml'))
+                rootfile = next(e.get('full-path') for e in container.iter() if e.get('full-path'))
+                root = _score_root(z.read(rootfile), f'{path.name}:{rootfile}')
+        except (zipfile.BadZipFile, KeyError, StopIteration, ET.ParseError) as e:
+            raise FatalError(f'{path.name} is a zip but not a valid .mxl file ({e})')
+        return data, _count_notes(root)
+
+    root = _score_root(data, path.name)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w') as z:
+        # The MusicXML spec puts an uncompressed mimetype entry first.
+        z.writestr(zipfile.ZipInfo('mimetype'), MXL_MIMETYPE, compress_type=zipfile.ZIP_STORED)
+        z.writestr('META-INF/container.xml', MXL_CONTAINER, compress_type=zipfile.ZIP_DEFLATED)
+        z.writestr('score.musicxml', data, compress_type=zipfile.ZIP_DEFLATED)
+    return buf.getvalue(), _count_notes(root)
+
+
+def import_musicxml(api, pdf_id, path):
+    """Attach an existing MusicXML file to a PDF, replacing any automatic draft."""
+    data, notes = prepare_import(path)
+    if notes == 0:
+        raise FatalError(f'{path.name} contains no notes; refusing to attach an empty score')
+    try:
+        result = api.upload_musicxml(pdf_id, data)
+    except ApiClientError as e:
+        raise FatalError(f'Upload refused: {e}' + (' (no PDF with that id)' if e.status == 404 else ''))
+    log.info('Attached %s to PDF %s: %d notes -> %s (%s bytes)',
+             path.name, pdf_id, notes, result['musicxml_r2_key'], result['bytes'])
+
+
+# Scans found by --typeset-only are remembered here, so later runs skip them
+# without downloading each one again just to look inside.
+KNOWN_SCANS_FILE = HERE / 'known_scans.json'
+
+
+def load_known_scans():
+    try:
+        return set(json.loads(KNOWN_SCANS_FILE.read_text(encoding='utf-8')))
+    except (FileNotFoundError, ValueError):
+        return set()
+
+
+def save_known_scans(ids):
+    KNOWN_SCANS_FILE.write_text(json.dumps(sorted(ids), indent=0), encoding='utf-8')
+
+
 def describe(item):
     title = item.get('title') or '?'
     desc = item.get('description') or ''
@@ -319,7 +440,15 @@ def main():
     parser.add_argument('--limit', type=int, default=0, help='convert at most N PDFs (default: all)')
     parser.add_argument('--retry-failed', action='store_true', help='also retry PDFs that failed before')
     parser.add_argument('--dry-run', action='store_true', help='list what would be converted, then stop')
-    parser.add_argument('--pdf', metavar='ID', help='convert just this PDF id, even if already converted')
+    parser.add_argument('--title', action='append', metavar='TITLE',
+                        help='only PDFs of the music record with exactly this title; repeatable')
+    parser.add_argument('--typeset-only', action='store_true',
+                        help='skip scanned PDFs, leaving them for later; convert only typeset ones')
+    parser.add_argument('--pdf', metavar='ID', help='convert just this PDF id')
+    parser.add_argument('--force', action='store_true',
+                        help='with --pdf: replace MusicXML it already has (e.g. a corrected import)')
+    parser.add_argument('--import', dest='import_args', nargs=2, metavar=('ID', 'FILE'),
+                        help='attach an existing MusicXML file (.mxl or .musicxml) to PDF ID')
     parser.add_argument('--keep-work', action='store_true', help='keep each temp folder for inspection')
     parser.add_argument('--verbose', action='store_true', help='log the Audiveris command line')
     args = parser.parse_args()
@@ -331,22 +460,52 @@ def main():
         api = Api(cfg['API_BASE'], cfg['CONVERTER_TOKEN'])
         timeout_s = cfg['TIMEOUT_MINUTES'] * 60
 
+        if args.import_args:
+            pdf_id, file_name = args.import_args
+            import_musicxml(api, pdf_id, Path(file_name))
+            return 0
+
+        # The worklist: PDFs without MusicXML. --pdf also consults it, with
+        # failures included, to tell whether that PDF already has a file.
+        data = api.pending(5000, args.retry_failed or bool(args.pdf))
+        items, total = data['items'], data['total']
+
         if args.pdf:
-            items, total = [{'id': args.pdf, 'title': args.pdf}], 1
-        else:
-            data = api.pending(5000, args.retry_failed)
-            items, total = data['items'], data['total']
+            match = [i for i in items if i['id'] == args.pdf]
+            if not match and not args.force:
+                raise FatalError(
+                    f'PDF {args.pdf} already has MusicXML (or does not exist). Converting it again '
+                    'would replace that file, including any corrected version you imported. '
+                    'Add --force to replace it anyway.')
+            items = match or [{'id': args.pdf, 'title': args.pdf}]
+
+        if args.title:
+            wanted = {t.strip().lower() for t in args.title}
+            items = [i for i in items if (i.get('title') or '').strip().lower() in wanted]
+
+        known_scans = load_known_scans() if args.typeset_only else set()
+        if known_scans:
+            before = len(items)
+            items = [i for i in items if i['id'] not in known_scans]
+            if before != len(items):
+                log.info('Skipping %d PDF(s) already known to be scans.', before - len(items))
 
         if args.limit:
             items = items[:args.limit]
 
-        log.info('%d PDF(s) need MusicXML%s; processing %d.',
-                 total, ' (including earlier failures)' if args.retry_failed else '', len(items))
+        scope = []
+        if args.retry_failed: scope.append('including earlier failures')
+        if args.title: scope.append('titles: ' + ', '.join(args.title))
+        if args.typeset_only: scope.append('typeset only')
+        log.info('%d PDF(s) need MusicXML; processing %d%s.',
+                 total, len(items), f" ({'; '.join(scope)})" if scope else '')
 
         if args.dry_run:
             for item in items:
                 note = '  [failed before]' if item.get('musicxml_status') == 'failed' else ''
                 log.info('  %s  %s%s', item['id'], describe(item), note)
+            if args.typeset_only:
+                log.info('(Scans are only identified once downloaded, so some of these may be skipped.)')
             return 0
 
         if not items:
@@ -359,15 +518,20 @@ def main():
         log.error('%s', e)
         return 2
 
-    done = failed = 0
+    done = failed = skipped = 0
     run_started = time.monotonic()
 
     try:
         for n, item in enumerate(items, 1):
             log.info('[%d/%d] %s  (%s)', n, len(items), describe(item), item['id'])
             try:
-                convert_one(api, audiveris, item, timeout_s, args.keep_work)
+                convert_one(api, audiveris, item, timeout_s, args.keep_work, args.typeset_only)
                 done += 1
+            except SkippedScan:
+                skipped += 1
+                known_scans.add(item['id'])
+                save_known_scans(known_scans)
+                log.info('  skipped: scanned PDF (left for later)')
             except ConversionError as e:
                 failed += 1
                 log.warning('  FAILED: %s', str(e).splitlines()[0])
@@ -382,17 +546,18 @@ def main():
 
     except FatalError as e:
         log.error('Stopping: %s', e)
-        return finish(done, failed, run_started, code=2)
+        return finish(done, failed, skipped, run_started, code=2)
     except KeyboardInterrupt:
         log.warning('Interrupted. The PDF in progress was left untouched and will be picked up next run.')
-        return finish(done, failed, run_started, code=130)
+        return finish(done, failed, skipped, run_started, code=130)
 
-    return finish(done, failed, run_started)
+    return finish(done, failed, skipped, run_started)
 
 
-def finish(done, failed, started, code=0):
+def finish(done, failed, skipped, started, code=0):
     minutes = (time.monotonic() - started) / 60
-    log.info('Finished: %d converted, %d failed, in %.1f minutes.', done, failed, minutes)
+    extra = f', {skipped} scans skipped' if skipped else ''
+    log.info('Finished: %d converted, %d failed%s, in %.1f minutes.', done, failed, extra, minutes)
     return code
 
 

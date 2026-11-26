@@ -65,7 +65,13 @@ From `tools\musicxml-converter`:
 | `py convert.py --limit 20` | Convert the next 20 |
 | `py convert.py` | Convert everything outstanding |
 | `py convert.py --retry-failed` | Also retry PDFs that failed before |
-| `py convert.py --pdf <id>` | (Re)convert one PDF, even if already done |
+| `py convert.py --title "Ps 1" --title "Ps 100"` | Only the PDFs of these music records (exact titles) |
+| `py convert.py --typeset-only` | Skip scanned PDFs, leaving them for later |
+| `py convert.py --pdf <id>` | Convert one PDF; refuses if it already has MusicXML |
+| `py convert.py --pdf <id> --force` | Convert one PDF, replacing the MusicXML it has |
+| `py convert.py --import <id> <file>` | Attach your own `.mxl` or `.musicxml` file to a PDF |
+
+Options combine: `--typeset-only --limit 50` converts the next 50 typeset PDFs.
 
 Do the `--limit 1` run first: it is the real check that Audiveris is installed
 and invoked correctly. `--keep-work` leaves the temp folder (path is logged)
@@ -74,6 +80,30 @@ with Audiveris' own output in `out\audiveris.log`.
 It processes oldest first and is safe to stop with Ctrl+C at any point — the
 PDF in progress is left untouched and picked up next run. Each run writes a log
 to `logs\`.
+
+## Typeset versus scanned PDFs
+
+Recognition is far better on **typeset** PDFs (made by notation software;
+sharp at any zoom) than on **scans** (a picture of a printed page). Typeset
+barlined music converts cleanly; scans of the hymnal give rough drafts.
+
+`--typeset-only` looks inside each downloaded PDF and skips scans without
+recording anything, so they stay available for later. Scans it finds are
+remembered in `known_scans.json` (gitignored), so later runs skip them without
+downloading them again. Delete that file to have them re-checked.
+
+## Correcting a piece
+
+Automatic results are drafts. For a piece you need to rely on — for example
+before transposing it:
+
+1. Convert it with `--keep-work`; the log prints the work folder holding the `.mxl`.
+2. Open that file in [MuseScore](https://musescore.org), fix it against the PDF,
+   and export it via **File → Export → MusicXML** (compressed or not).
+3. Attach it: `py convert.py --import <pdf-id> "C:\path\to\Psalm 1.mxl"`
+
+The import replaces the draft. Afterwards `--pdf <id>` will not overwrite it
+without `--force`, and bulk runs never touch PDFs that already have MusicXML.
 
 ## What gets recorded
 

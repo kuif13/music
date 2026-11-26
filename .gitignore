@@ -11,3 +11,4 @@ __pycache__/
 .dev.vars
 tools/musicxml-converter/converter.env
 tools/musicxml-converter/logs/
+tools/musicxml-converter/known_scans.json
